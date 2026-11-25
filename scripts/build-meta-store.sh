@@ -14,6 +14,11 @@
 #
 # Usage:
 #   scripts/build-meta-store.sh com.yourname.plezyquest "Plezy for Quest"
+#   BUILD_NUMBER=151 scripts/build-meta-store.sh ...
+#
+# Every upload to a channel needs a higher version code than the build already
+# on it, and this fork does not bump pubspec's (upstream owns it), so set
+# BUILD_NUMBER above what `ovr-platform-util get-release-channel-data` shows.
 set -euo pipefail
 
 APPLICATION_ID="${1:-}"
@@ -38,6 +43,7 @@ python3 scripts/meta-store-manifest.py android/app/src/main/AndroidManifest.xml 
 
 flutter build apk --release \
   --target-platform android-arm64 \
+  ${BUILD_NUMBER:+--build-number="$BUILD_NUMBER"} \
   -Pplezy.applicationId="$APPLICATION_ID" \
   -Pplezy.appLabel="$APP_LABEL" \
   -Pplezy.minSdk=29 \

@@ -48,6 +48,10 @@ object ImmersiveSession {
   @JvmStatic
   external fun nativeSetContentFps(fps: Float)
 
+  /** The film's display aspect, and whether the renderer letterboxed it into the swapchain. */
+  @JvmStatic
+  external fun nativeSetContentShape(aspect: Float, letterboxed: Boolean)
+
   @JvmStatic
   external fun nativeStarfieldSurface(): Surface?
 
@@ -65,6 +69,16 @@ object ImmersiveSession {
   fun setContentFps(fps: Double) {
     if (!loaded || fps <= 0.0) return
     nativeSetContentFps(fps.toFloat())
+  }
+
+  /**
+   * Tells the session the film's shape so the screen takes it, instead of the
+   * picture being stretched over a fixed 16:9 frame. Held like the frame rate,
+   * so it can arrive before the session exists.
+   */
+  fun setContentShape(displayWidth: Int, displayHeight: Int, letterboxed: Boolean) {
+    if (!loaded || displayWidth <= 0 || displayHeight <= 0) return
+    nativeSetContentShape(displayWidth.toFloat() / displayHeight.toFloat(), letterboxed)
   }
 
   /**
@@ -407,6 +421,8 @@ class ImmersivePlayerActivity : Activity() {
       // The subtitle plane goes with the picture: mpv renders subtitles into
       // it, and its layer is composited with the same geometry as the film.
       val subtitles = ImmersiveSession.nativeSubtitleSurface()
+      // Before the attach, which publishes the current shape straight away.
+      core.externalVideoShapeListener = ImmersiveSession::setContentShape
       core.attachExternalVideoSurface(
         started,
         subtitles,
@@ -525,6 +541,7 @@ class ImmersivePlayerActivity : Activity() {
     // Order matters: the player has to let go of the swapchain surface before
     // the session tears it down, or mpv keeps writing into freed buffers.
     if (attachedToPlayer) {
+      ActiveVideoPlayer.current()?.externalVideoShapeListener = null
       ActiveVideoPlayer.current()?.detachExternalVideoSurface()
       attachedToPlayer = false
     }

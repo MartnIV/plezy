@@ -233,6 +233,17 @@ struct Session {
   // The film's frame rate, pushed from Dart. Applied once the session exists;
   // playback usually starts before the viewer moves it to the big screen.
   std::atomic<float> contentFps{0.0f};
+  // The film's display aspect (width/height after its pixel aspect), and
+  // whether the renderer letterboxed it into the swapchain itself. 0 = not
+  // known yet; the screen then stays 16:9.
+  //
+  // The two renderers fill the swapchain differently. mpv's mediacodec vo
+  // queues decoded frames straight into the Surface, so the buffer IS the
+  // picture at whatever shape it has, and the compositor stretches it over
+  // the layer. A GL vo (shaders, tone mapping) renders into the full
+  // swapchain with the picture fitted inside it, bars and all.
+  std::atomic<float> contentAspect{0.0f};
+  std::atomic<bool> contentLetterboxed{false};
   std::atomic<bool> refreshRatePending{false};
 
   std::atomic<int> background{static_cast<int>(Background::Black)};
@@ -1080,16 +1091,45 @@ void SubmitFrame(Session& s) {
   // This needs no extension -- eyeVisibility is core OpenXR -- and no second
   // decode, which is what makes 3D nearly free here.
   const StereoMode stereo = static_cast<StereoMode>(s.stereoMode.load());
-  XrRect2Di leftRect{{0, 0}, {s.width, s.height}};
+
+  // The part of the swapchain that holds picture. All of it for the
+  // mediacodec vo; for a GL vo, the rectangle mpv fitted the film into, so
+  // its bars are cropped away rather than shown as part of the screen.
+  float frameAspect = s.contentAspect.load();
+  if (!(frameAspect > 0.2f && frameAspect < 8.0f)) frameAspect = kScreenAspectRatio;
+  XrRect2Di picture{{0, 0}, {s.width, s.height}};
+  if (s.contentLetterboxed.load()) {
+    const float swapchainAspect = static_cast<float>(s.width) / static_cast<float>(s.height);
+    if (frameAspect > swapchainAspect) {
+      const int32_t h = static_cast<int32_t>(static_cast<float>(s.width) / frameAspect + 0.5f);
+      picture = {{0, (s.height - h) / 2}, {s.width, h}};
+    } else {
+      const int32_t w = static_cast<int32_t>(static_cast<float>(s.height) * frameAspect + 0.5f);
+      picture = {{(s.width - w) / 2, 0}, {w, s.height}};
+    }
+  }
+
+  // What one eye sees. Half-width SBS and half-height TB squeeze each eye's
+  // view into half the frame and are meant to be shown at the frame's own
+  // shape; full-width SBS (e.g. 3840x1080) and full-height TB carry each
+  // eye at its true size, so the shape halves. Real films are never as wide
+  // as 2.6:1 per eye or as tall as 1.2:1, which is what tells them apart.
+  float eyeAspect = frameAspect;
+  if (stereo == StereoMode::SideBySide && frameAspect > 2.6f) eyeAspect = frameAspect / 2.0f;
+  if (stereo == StereoMode::TopBottom && frameAspect < 1.2f) eyeAspect = frameAspect * 2.0f;
+
+  XrRect2Di leftRect = picture;
   XrRect2Di rightRect = leftRect;
   switch (stereo) {
     case StereoMode::SideBySide:
-      leftRect = {{0, 0}, {s.width / 2, s.height}};
-      rightRect = {{s.width / 2, 0}, {s.width / 2, s.height}};
+      leftRect.extent.width = picture.extent.width / 2;
+      rightRect = leftRect;
+      rightRect.offset.x += picture.extent.width / 2;
       break;
     case StereoMode::TopBottom:
-      leftRect = {{0, 0}, {s.width, s.height / 2}};
-      rightRect = {{0, s.height / 2}, {s.width, s.height / 2}};
+      leftRect.extent.height = picture.extent.height / 2;
+      rightRect = leftRect;
+      rightRect.offset.y += picture.extent.height / 2;
       break;
     case StereoMode::Mono:
       break;
@@ -1113,8 +1153,15 @@ void SubmitFrame(Session& s) {
   const float screenDistance = g_debug.screenDistance > 0.0f ? g_debug.screenDistance : preset.distanceMeters;
   const float screenAngle = g_debug.screenAngleDegrees > 0.0f ? g_debug.screenAngleDegrees : preset.angleDegrees;
   cylinder.radius = screenDistance;
-  cylinder.centralAngle = screenAngle / 57.29578f;
-  cylinder.aspectRatio = kScreenAspectRatio;
+  // The preset describes a 16:9 screen. The film takes its own shape inside
+  // that frame, the way a cinema masks its screen: wider films keep the full
+  // width and lose height, narrower ones keep the full height and lose width.
+  // Either way it lands exactly where mpv's letterboxed layout would have put
+  // it, which is what keeps the subtitle plane (still the full 16:9 frame)
+  // lined up with the picture.
+  const float frameAngle = screenAngle / 57.29578f;
+  cylinder.centralAngle = eyeAspect >= kScreenAspectRatio ? frameAngle : frameAngle * eyeAspect / kScreenAspectRatio;
+  cylinder.aspectRatio = eyeAspect;
 
   // The control bar, composited over the film. Later layers draw on top, so
   // the order here is what puts it in front rather than behind.
@@ -1177,6 +1224,10 @@ void SubmitFrame(Session& s) {
   subtitleBlend.next = &subtitleLayout;
 
   XrCompositionLayerCylinderKHR subtitles = cylinder;
+  // The full frame, not the film's shape: mpv lays subtitles out over the
+  // whole surface, sometimes in the bars below a wide film.
+  subtitles.centralAngle = frameAngle;
+  subtitles.aspectRatio = kScreenAspectRatio;
   subtitles.next = &subtitleBlend;
   subtitles.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
   subtitles.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -1423,6 +1474,14 @@ Java_com_edde746_plezy_xr_ImmersiveSession_nativeSetContentFps(JNIEnv*, jclass, 
   // Applied on the session thread: the refresh request belongs with the frame
   // loop, and this may arrive before the session exists at all.
   g_session.refreshRatePending.store(true);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_edde746_plezy_xr_ImmersiveSession_nativeSetContentShape(JNIEnv*, jclass, jfloat aspect,
+                                                                 jboolean letterboxed) {
+  g_session.contentLetterboxed.store(letterboxed == JNI_TRUE);
+  g_session.contentAspect.store(static_cast<float>(aspect));
+  LOGI("content shape %.3f:1 %s", static_cast<double>(aspect), letterboxed ? "letterboxed" : "full-frame");
 }
 
 extern "C" JNIEXPORT void JNICALL

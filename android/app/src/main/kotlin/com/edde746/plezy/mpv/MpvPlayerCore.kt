@@ -370,6 +370,25 @@ class MpvPlayerCore private constructor(
   // surface the headset is being fed from.
   @Volatile private var externalVideoSurface: Surface? = null
 
+  /**
+   * Told the film's display shape while output is on an external surface:
+   * (display width, display height, letterboxed). The immersive screen has no
+   * SurfaceView to size the way the panel does -- with the mediacodec vo the
+   * compositor stretches whatever buffer arrives over the whole layer -- so
+   * it shapes the layer itself. `letterboxed` is true when a GL vo is
+   * rendering, which fits the picture inside the surface with bars.
+   */
+  @Volatile var externalVideoShapeListener: ((Int, Int, Boolean) -> Unit)? = null
+
+  private fun publishExternalVideoShape() {
+    if (externalVideoSurface == null) return
+    val listener = externalVideoShapeListener ?: return
+    val w = videoDisplayWidth
+    val h = videoDisplayHeight
+    if (w <= 0 || h <= 0) return
+    listener(w, h, !usesMediaCodecVo || appliedGpuVoTarget != null)
+  }
+
   @Volatile private var pendingSurface: Surface? = null
 
   @Volatile private var attachedSurface: Surface? = null
@@ -1325,6 +1344,7 @@ class MpvPlayerCore private constructor(
     osdSurfaceGeneration += 1L
     videoOutputEpoch += 1L
     rememberSurfaceSize(width, height)
+    publishExternalVideoShape()
     if (player == null) {
       PlayerDebugLog.d(TAG) { "Deferring external surface until MPV init completes" }
       return
@@ -1455,6 +1475,7 @@ class MpvPlayerCore private constructor(
         if (w > 0 && w != videoDisplayWidth) {
           videoDisplayWidth = w
           applyVideoRectLayout()
+          publishExternalVideoShape()
         }
       }
     }
@@ -1464,6 +1485,7 @@ class MpvPlayerCore private constructor(
         if (h > 0 && h != videoDisplayHeight) {
           videoDisplayHeight = h
           applyVideoRectLayout()
+          publishExternalVideoShape()
         }
       }
     }
@@ -1529,6 +1551,7 @@ class MpvPlayerCore private constructor(
               }
             }
             appliedGpuVoTarget = target
+            publishExternalVideoShape()
             if (p == null) return@withLock
             applyRenderTier(p, glVoActive = target != null)
             if (target != null) {

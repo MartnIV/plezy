@@ -132,6 +132,7 @@ class _VersionColumn extends StatelessWidget {
         return _SelectionTile(
           key: scope.keyFor(index),
           label: version.displayLabel,
+          subtitle: version.fileLabel,
           isSelected: isSelected,
           onTap: () => onSelected(index),
         );
@@ -195,6 +196,7 @@ class _QualityColumn extends StatelessWidget {
 
 class _SelectionTile extends StatelessWidget {
   final String label;
+  final String? subtitle;
   final String? trailingText;
   final bool isSelected;
   final bool enabled;
@@ -203,6 +205,7 @@ class _SelectionTile extends StatelessWidget {
   const _SelectionTile({
     super.key,
     required this.label,
+    this.subtitle,
     this.trailingText,
     required this.isSelected,
     this.enabled = true,
@@ -231,6 +234,14 @@ class _SelectionTile extends StatelessWidget {
 
     return FocusableListTile(
       title: Text(label, style: TextStyle(color: titleColor)),
+      subtitle: subtitle == null
+          ? null
+          : Text(
+              subtitle!,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: trailingColor),
+            ),
       trailing: trailing,
       enabled: enabled,
       onTap: onTap,

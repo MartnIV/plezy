@@ -5,6 +5,7 @@ import '../utils/codec_utils.dart';
 import '../utils/formatters.dart';
 import '../utils/json_utils.dart';
 import '../utils/resolution_label.dart';
+import '../utils/stereo_layout.dart';
 import 'media_part.dart';
 
 part 'media_version.g.dart';
@@ -110,8 +111,28 @@ class MediaVersion {
     if (name != null && name!.isNotEmpty) {
       return parts.isEmpty && (bitrate == null || bitrate! <= 0) ? name! : '$name · $label';
     }
-    return label;
+    // A 3D copy merged into a film's versions is otherwise the same 1080p
+    // H.264 MKV as the 2D one, and the menu offers three identical lines.
+    final stereo = stereoLabel;
+    return stereo == null ? label : '$stereo · $label';
   }
+
+  /// The file this version plays, without its folder: release names say what
+  /// the technical label cannot (edition, language, 3D, source). Null when the
+  /// server hides paths. Multi-part versions name the first and count the rest.
+  String? get fileLabel {
+    final files = parts.map((p) => p.file).whereType<String>().where((f) => f.isNotEmpty).toList();
+    if (files.isEmpty) return null;
+    final first = files.first.split(RegExp(r'[/\\]')).last;
+    return files.length > 1 ? '$first (+${files.length - 1})' : first;
+  }
+
+  /// "3D SBS" or "3D TB" when a part's file name declares a 3D layout.
+  String? get stereoLabel => switch (detectStereoLayout(parts.map((p) => p.file))) {
+    StereoLayout.sideBySide => '3D SBS',
+    StereoLayout.topBottom => '3D TB',
+    StereoLayout.unknown => null,
+  };
 
   /// Version signature used for matching equivalent versions across episodes.
   /// Format: "resolution:codec:container".

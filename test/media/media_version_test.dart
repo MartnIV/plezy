@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:plezy/media/media_part.dart';
 import 'package:plezy/media/media_version.dart';
 
 void main() {
@@ -66,6 +67,35 @@ void main() {
 
       expect(MediaVersion.findMatchingIndex(const [], {'1080:h264:mkv'}), isNull);
       expect(MediaVersion.findMatchingIndex([candidate], const {}), isNull);
+    });
+  });
+
+  group('fileLabel and 3D labels', () {
+    MediaVersion version(List<String?> files) => MediaVersion(
+      id: '1',
+      videoResolution: '1080',
+      videoCodec: 'h264',
+      container: 'mkv',
+      parts: [for (final (i, f) in files.indexed) MediaPart(id: '$i', file: f)],
+    );
+
+    test('names the file without its folder', () {
+      expect(version(['/media/DT/Films/avatar h sbs/avatar 3d h-sbs.mkv']).fileLabel, 'avatar 3d h-sbs.mkv');
+    });
+
+    test('counts extra parts', () {
+      expect(version(['/a/Titanic pt1.mkv', '/a/Titanic pt2.mkv']).fileLabel, 'Titanic pt1.mkv (+1)');
+    });
+
+    test('is null when the server hides paths', () {
+      expect(version([null]).fileLabel, isNull);
+      expect(version([]).fileLabel, isNull);
+    });
+
+    test('prefixes the 3D layout', () {
+      expect(version(['/x/avatar 3d h-sbs.mkv']).displayLabel, startsWith('3D SBS · '));
+      expect(version(['/x/Avatar 3D half TB (2009).mkv']).displayLabel, startsWith('3D TB · '));
+      expect(version(['/x/Avatar.2009.2160p.mkv']).displayLabel, isNot(contains('3D')));
     });
   });
 }

@@ -399,6 +399,7 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
     // the poster synchronously inside `setMetadata` (~270 ms); the
     // controls populate a beat after first frame which is fine.
     _immersiveTitle = metadata.displayTitle;
+    _pushImmersiveStereoHint(metadata, mediaInfo);
     if (_mediaControlsManager != null) {
       unawaited(
         _mediaControlsManager!.updateMetadata(
@@ -635,6 +636,28 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
     );
   }
 
+  /// Tells the headset which 3D layout this film's name declares, keyed by the
+  /// item so a layout the viewer picked by hand for it can win next time.
+  ///
+  /// Sent for every item, 2D included, so the previous film's layout never
+  /// carries over to the next one. Usually arrives before playback is on the
+  /// big screen; the native side holds it.
+  void _pushImmersiveStereoHint(MediaItem metadata, MediaSourceInfo? mediaInfo) {
+    if (!PlatformDetector.isVR()) return;
+    final versions = metadata.mediaVersions ?? const <MediaVersion>[];
+    final version = versions.isEmpty ? null : versions[(mediaInfo?.mediaIndex ?? 0).clamp(0, versions.length - 1)];
+    final parts = version?.parts ?? const [];
+    final part = parts.isEmpty ? null : parts[(mediaInfo?.partIndex ?? 0).clamp(0, parts.length - 1)];
+    final layout = detectStereoLayout([part?.file, version?.name, metadata.editionTitle, metadata.displayTitle]);
+    unawaited(
+      immersiveControlChannel
+          .invokeMethod<void>('setStereoHint', <String, dynamic>{'key': metadata.globalKey, 'layout': layout.index})
+          .catchError((Object error) {
+            appLogger.d('Immersive stereo hint push failed: $error');
+          }),
+    );
+  }
+
   /// Lets the headset's controllers drive playback while the panel is
   /// backgrounded behind the immersive screen.
   ///
@@ -654,6 +677,10 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
           router.route(const SkipForwardEvent(null));
         case 'seekBackward':
           router.route(const SkipBackwardEvent(null));
+        case 'seekTo':
+          // From dragging the timeline with the controller's laser.
+          final ms = (call.arguments as Map?)?['positionMs'];
+          if (ms is num) router.route(SeekEvent(Duration(milliseconds: ms.toInt())));
       }
       return null;
     });

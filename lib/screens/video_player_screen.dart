@@ -90,6 +90,7 @@ import '../utils/player_utils.dart';
 import '../utils/orientation_helper.dart';
 import '../utils/device_channel.dart';
 import '../utils/immersive_playback.dart';
+import '../utils/stereo_layout.dart';
 import '../utils/platform_detector.dart';
 import '../utils/provider_extensions.dart';
 import '../utils/snackbar_helper.dart';

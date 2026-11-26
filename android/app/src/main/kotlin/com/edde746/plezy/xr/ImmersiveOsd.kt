@@ -158,6 +158,19 @@ object ImmersiveOsd {
     Log.i(TAG, "space background drawn")
   }
 
+  /**
+   * Where the last draw put each control, as [id, left, top, right, bottom]
+   * quintets in OSD pixels: ids 0-2 the transport, 3+ the icon buttons, 100
+   * the timeline. The session hit-tests the laser against these, so pointing
+   * agrees with what is on screen by construction rather than by a second
+   * copy of the layout.
+   */
+  @Volatile
+  var hitRegions: FloatArray = FloatArray(0)
+    private set
+
+  const val REGION_TIMELINE = 100
+
   fun draw(
     target: Surface,
     status: ImmersivePlaybackStatus,
@@ -259,6 +272,31 @@ object ImmersiveOsd {
       val rowCentre = body.top + h * 0.62f
       val discRadius = h * 0.105f
       val step = discRadius * 2.5f
+
+      // Generous targets: a laser held at arm's length wobbles, and a near
+      // miss that does nothing feels broken.
+      val hits = ArrayList<Float>()
+      fun hit(id: Int, l: Float, t: Float, r: Float, b: Float) {
+        hits.add(id.toFloat()); hits.add(l); hits.add(t); hits.add(r); hits.add(b)
+      }
+      val reach = discRadius * 1.2f
+      for (i in 0..2) {
+        val cx = left + discRadius + step * i
+        hit(i, cx - reach, rowCentre - reach, cx + reach, rowCentre + reach)
+      }
+      val railSlack = h * 0.07f
+      hit(REGION_TIMELINE, left, railTop - railSlack, right, railTop + railHeight + railSlack)
+      run {
+        // Mirrors drawIconButtons' walk from the right.
+        val radius = discRadius * 0.86f
+        val iconReach = radius * 1.25f
+        var cx = right - radius
+        for (index in buttons.indices.reversed()) {
+          hit(3 + index, cx - iconReach, rowCentre - iconReach, cx + iconReach, rowCentre + iconReach)
+          cx -= radius * 2f + if (buttons[index] == BarIcon.EXIT) radius * 2.1f else radius * 0.72f
+        }
+      }
+      hitRegions = hits.toFloatArray()
 
       // Transport group: back, play/pause, forward. Focus 0, 1, 2.
       drawSkipControl(canvas, left + discRadius, rowCentre, discRadius * 0.86f, false, focusedButton == 0, h)

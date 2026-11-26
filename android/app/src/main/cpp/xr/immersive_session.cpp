@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <EGL/egl.h>
@@ -134,10 +135,30 @@ constexpr int kOsdPixelWidth = 1792;
 // and the one a viewer already knows how to read.
 constexpr int kOsdPixelHeight = 460;
 
-// How a 3D film packs both eyes into one picture. Nothing detects this: the
-// container rarely says, and guessing wrong is worse than asking, so the
-// viewer cycles it and sees the result immediately.
+// How a 3D film packs both eyes into one picture. The container rarely says,
+// so the panel guesses from the file name (Avatar 3D H-SBS) and the viewer can
+// cycle it with the grip, which Kotlin remembers for that film.
 enum class StereoMode { Mono = 0, SideBySide = 1, TopBottom = 2 };
+
+// The layouts the grip cycles through. Swapped variants exist because a few
+// releases put the right eye first and no name says so: the depth then reads
+// inside-out, which is uncomfortable rather than obviously wrong.
+constexpr int kStereoLayoutCount = 5;
+StereoMode StereoOf(int layout) {
+  switch (layout) {
+    case 1: case 3: return StereoMode::SideBySide;
+    case 2: case 4: return StereoMode::TopBottom;
+    default: return StereoMode::Mono;
+  }
+}
+bool EyesSwapped(int layout) { return layout == 3 || layout == 4; }
+
+// In 3D, subtitles float this much closer than the screen. On the screen
+// itself they sit at the film's zero depth, so anything that comes out of it
+// passes in front of the words while the eye is still focused on them, which
+// is the commonest complaint about 3D subtitles. Same angular size, so they
+// read no larger, just nearer.
+constexpr float kStereoSubtitleDepthFactor = 0.85f;
 
 // What sits behind the screen.
 enum class Background { Black = 0, Space = 1, Passthrough = 2 };
@@ -153,6 +174,26 @@ enum class Background { Black = 0, Space = 1, Passthrough = 2 };
 // being resampled on the way in.
 constexpr int kStarfieldWidth = 6000;
 constexpr int kStarfieldHeight = 3000;
+
+// Where the bar's controls are, in OSD pixels, as Kotlin last drew them. The
+// layout lives with the drawing code; hit-testing lives here so hovering
+// needs no round trip per frame.
+struct HitRegion {
+  int id;
+  float left, top, right, bottom;
+};
+// The timeline's region id: a drag target rather than a button.
+constexpr int kRegionTimeline = 100;
+
+// The laser and its cursor. Small textures painted once from native code.
+constexpr int kBeamPixelWidth = 16;
+constexpr int kBeamPixelHeight = 256;
+constexpr int kCursorPixelSize = 64;
+// Beam width and the cursor's diameter at the bar, before screen scaling.
+constexpr float kBeamWidthMeters = 0.006f;
+constexpr float kCursorSizeMeters = 0.032f;
+// How far the beam reaches when it is not touching the bar.
+constexpr float kBeamFreeLengthMeters = 1.6f;
 
 // The control bar's buttons, navigated with the stick rather than pointed at.
 // Focus 0 is the play/pause disc the bar already draws at its left edge, not
@@ -229,6 +270,36 @@ struct Session {
   XrAction seekAction = XR_NULL_HANDLE;
   XrAction recenterAction = XR_NULL_HANDLE;
   XrAction stereoAction = XR_NULL_HANDLE;
+  // Pointing, as in the panel: an aim pose per hand and the trigger to press.
+  XrAction aimAction = XR_NULL_HANDLE;
+  XrAction triggerAction = XR_NULL_HANDLE;
+  XrPath handPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};  // left, right
+  XrSpace aimSpaces[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+  // The hand that last pulled its trigger owns the laser. Right by default.
+  int activeHand = 1;
+  XrTime lastDisplayTime = 0;
+  // The bar's placement last frame, in `space`. PollInput runs before the
+  // frame is built, so it hit-tests against where the bar was a frame ago.
+  XrVector3f osdCentre{0.0f, 0.0f, 0.0f};
+  float osdWidth = 0.0f;
+  float osdHeight = 0.0f;
+  // What the laser is doing, for SubmitFrame to draw.
+  bool pointerTracked = false;
+  XrVector3f pointerOrigin{0.0f, 0.0f, 0.0f};
+  XrVector3f pointerDirection{0.0f, 0.0f, -1.0f};
+  float pointerLength = 0.0f;
+  bool pointerOnOsd = false;
+  int hoverRegion = -1;
+  bool dragging = false;
+  int lastScrub = -1;
+  int lastScrubSent = -1;
+  std::chrono::steady_clock::time_point lastScrubTime{};
+  bool triggerHeldOnFocus = false;
+  std::chrono::steady_clock::time_point lastKeepAlive{};
+  std::mutex hitMutex;
+  std::vector<HitRegion> hitRegions;
+  XrSwapchain beamSwapchain = XR_NULL_HANDLE;
+  XrSwapchain cursorSwapchain = XR_NULL_HANDLE;
   std::atomic<int> stereoMode{static_cast<int>(StereoMode::Mono)};
   // The film's frame rate, pushed from Dart. Applied once the session exists;
   // playback usually starts before the viewer moves it to the big screen.
@@ -526,6 +597,15 @@ constexpr int kInputPlayPause = 1;
 constexpr int kInputSeekBackward = 2;
 constexpr int kInputSeekForward = 3;
 constexpr int kInputExit = 4;
+// The laser is resting on the bar: keep it up.
+constexpr int kInputKeepAlive = 5;
+// A trigger pull while the bar is hidden: bring it up, press nothing.
+constexpr int kInputShowBar = 6;
+// Timeline drag, as base + position in ten-thousandths of the film. Scrub
+// previews while held; seek-to commits on release.
+constexpr int kInputScrubBase = 100000;
+constexpr int kInputSeekToBase = 200000;
+constexpr int kInputFractionScale = 10000;
 // 3D layout, reported as a base plus the mode so it needs no second callback
 // (and therefore no second R8 keep rule).
 constexpr int kInputStereoModeBase = 10;
@@ -554,11 +634,19 @@ bool CreateInput(Session& s) {
     return false;
   }
 
-  const auto createAction = [&](const char* name, const char* localized, XrActionType type, XrAction* out) {
+  s.handPaths[0] = ToPath(s.instance, "/user/hand/left");
+  s.handPaths[1] = ToPath(s.instance, "/user/hand/right");
+  const auto createAction = [&](const char* name, const char* localized, XrActionType type, XrAction* out,
+                                bool perHand = false) {
     XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
     std::strncpy(info.actionName, name, XR_MAX_ACTION_NAME_SIZE - 1);
     std::strncpy(info.localizedActionName, localized, XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
     info.actionType = type;
+    // Per hand where the hand matters: each controller has its own laser.
+    if (perHand) {
+      info.countSubactionPaths = 2;
+      info.subactionPaths = s.handPaths;
+    }
     return XR_SUCCEEDED(xrCreateAction(s.actionSet, &info, out));
   };
 
@@ -566,7 +654,9 @@ bool CreateInput(Session& s) {
       !createAction("exit_immersive", "Leave the big screen", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.exitAction) ||
       !createAction("recenter", "Bring the screen in front of me", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.recenterAction) ||
       !createAction("stereo_mode", "Change the 3D layout", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.stereoAction) ||
-      !createAction("seek", "Seek", XR_ACTION_TYPE_VECTOR2F_INPUT, &s.seekAction)) {
+      !createAction("seek", "Seek", XR_ACTION_TYPE_VECTOR2F_INPUT, &s.seekAction) ||
+      !createAction("aim", "Point", XR_ACTION_TYPE_POSE_INPUT, &s.aimAction, true) ||
+      !createAction("select", "Press what you point at", XR_ACTION_TYPE_BOOLEAN_INPUT, &s.triggerAction, true)) {
     LOGE("could not create the player actions");
     return false;
   }
@@ -587,6 +677,10 @@ bool CreateInput(Session& s) {
       // Grip, which nothing else here uses.
       {s.stereoAction, ToPath(s.instance, "/user/hand/right/input/squeeze/value")},
       {s.stereoAction, ToPath(s.instance, "/user/hand/left/input/squeeze/value")},
+      {s.aimAction, ToPath(s.instance, "/user/hand/right/input/aim/pose")},
+      {s.aimAction, ToPath(s.instance, "/user/hand/left/input/aim/pose")},
+      {s.triggerAction, ToPath(s.instance, "/user/hand/right/input/trigger/value")},
+      {s.triggerAction, ToPath(s.instance, "/user/hand/left/input/trigger/value")},
   };
 
   XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
@@ -608,6 +702,17 @@ bool CreateInput(Session& s) {
     return false;
   }
   s.actionsAttached = true;
+  for (int hand = 0; hand < 2; ++hand) {
+    XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+    spaceInfo.action = s.aimAction;
+    spaceInfo.subactionPath = s.handPaths[hand];
+    spaceInfo.poseInActionSpace.orientation.w = 1.0f;
+    if (XR_FAILED(xrCreateActionSpace(s.session, &spaceInfo, &s.aimSpaces[hand]))) {
+      // Not fatal: the stick and buttons still work without a laser.
+      LOGE("could not create the aim space for hand %d", hand);
+      s.aimSpaces[hand] = XR_NULL_HANDLE;
+    }
+  }
   LOGI("controller actions attached");
   return true;
 }
@@ -659,6 +764,91 @@ void ApplyRefreshRateForContent(Session& s) {
     LOGI("display refresh %.2f Hz for %.3f fps content (error %.4f)", best, fps, bestError);
   } else {
     LOGE("xrRequestDisplayRefreshRateFB(%.2f) failed: %d", best, result);
+  }
+}
+
+// Fills a surface swapchain once from the CPU. For the laser and its cursor:
+// textures this small are not worth a GL path, and drawing them here keeps
+// the pointer independent of anything Kotlin is doing.
+template <typename Pixel>
+bool PaintSurface(JNIEnv* env, jobject surface, int width, int height, const Pixel& pixel) {
+  ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+  if (window == nullptr) return false;
+  ANativeWindow_setBuffersGeometry(window, width, height, WINDOW_FORMAT_RGBA_8888);
+  ANativeWindow_Buffer buffer;
+  if (ANativeWindow_lock(window, &buffer, nullptr) != 0) {
+    ANativeWindow_release(window);
+    return false;
+  }
+  for (int y = 0; y < buffer.height; ++y) {
+    auto* row = static_cast<uint8_t*>(buffer.bits) + static_cast<size_t>(y) * buffer.stride * 4;
+    for (int x = 0; x < buffer.width; ++x) {
+      float r, g, b, a;
+      pixel(x, y, r, g, b, a);
+      row[x * 4 + 0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+      row[x * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+      row[x * 4 + 2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+      row[x * 4 + 3] = static_cast<uint8_t>(std::clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f);
+    }
+  }
+  ANativeWindow_unlockAndPost(window);
+  ANativeWindow_release(window);
+  return true;
+}
+
+// The laser and the dot where it lands, in the bar's accent blue.
+void CreatePointerSwapchains(Session& s, JNIEnv* env, PFN_xrCreateSwapchainAndroidSurfaceKHR create) {
+  const auto make = [&](int w, int h, XrSwapchain* out, jobject* surface) {
+    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    info.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    info.width = static_cast<uint32_t>(w);
+    info.height = static_cast<uint32_t>(h);
+    if (XR_FAILED(create(s.session, &info, out, surface)) || *surface == nullptr) {
+      *out = XR_NULL_HANDLE;
+      return false;
+    }
+    return true;
+  };
+
+  jobject beamSurface = nullptr;
+  if (make(kBeamPixelWidth, kBeamPixelHeight, &s.beamSwapchain, &beamSurface)) {
+    // Soft across its width; brightest at the hand, fading toward the bar so
+    // the cursor, not the line, reads as where it lands. Row 0 is the far end.
+    PaintSurface(env, beamSurface, kBeamPixelWidth, kBeamPixelHeight,
+                 [](int x, int y, float& r, float& g, float& b, float& a) {
+                   const float across = std::fabs((x + 0.5f) / kBeamPixelWidth * 2.0f - 1.0f);
+                   const float along = (y + 0.5f) / kBeamPixelHeight;  // 0 far, 1 at the hand
+                   const float core = std::max(0.0f, 1.0f - across * across);
+                   const float nearFade = std::min(1.0f, (1.0f - along) * 12.0f);
+                   r = 0.70f + 0.30f * core;
+                   g = 0.82f + 0.18f * core;
+                   b = 1.0f;
+                   a = core * (0.25f + 0.55f * along) * nearFade;
+                 });
+    env->DeleteLocalRef(beamSurface);
+  } else {
+    LOGE("could not create the laser swapchain; pointing works without the beam");
+  }
+
+  jobject cursorSurface = nullptr;
+  if (make(kCursorPixelSize, kCursorPixelSize, &s.cursorSwapchain, &cursorSurface)) {
+    // A white dot with a blue halo, legible on the dark bar and on a pale
+    // focused button alike.
+    PaintSurface(env, cursorSurface, kCursorPixelSize, kCursorPixelSize,
+                 [](int x, int y, float& r, float& g, float& b, float& a) {
+                   const float cx = (x + 0.5f) / kCursorPixelSize * 2.0f - 1.0f;
+                   const float cy = (y + 0.5f) / kCursorPixelSize * 2.0f - 1.0f;
+                   const float d = std::sqrt(cx * cx + cy * cy);
+                   const float dot = std::clamp((0.42f - d) / 0.06f, 0.0f, 1.0f);
+                   const float halo = std::clamp((1.0f - d) / 0.58f, 0.0f, 1.0f);
+                   r = 0.55f + 0.45f * dot;
+                   g = 0.75f + 0.25f * dot;
+                   b = 1.0f;
+                   a = std::max(dot, halo * halo * 0.55f);
+                 });
+    env->DeleteLocalRef(cursorSurface);
+  } else {
+    LOGE("could not create the cursor swapchain");
   }
 }
 
@@ -721,6 +911,7 @@ bool CreateSurfaceSwapchain(Session& s, JNIEnv* env) {
   }
   s.osdSurface = env->NewGlobalRef(localOsdSurface);
   LOGI("osd swapchain ready %dx%d", kOsdPixelWidth, kOsdPixelHeight);
+  CreatePointerSwapchains(s, env, createSurfaceSwapchain);
 
   XrSwapchainCreateInfo starInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
   starInfo.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
@@ -896,6 +1087,188 @@ void PollEvents(Session& s) {
 
 void DispatchInput(JNIEnv* env, int action);
 
+XrVector3f Add(XrVector3f a, XrVector3f b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+XrVector3f Sub(XrVector3f a, XrVector3f b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+XrVector3f Scale(XrVector3f a, float k) { return {a.x * k, a.y * k, a.z * k}; }
+float Dot(XrVector3f a, XrVector3f b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+XrVector3f Cross(XrVector3f a, XrVector3f b) {
+  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+XrVector3f Normalize(XrVector3f a) {
+  const float len = std::sqrt(Dot(a, a));
+  return len > 1e-6f ? Scale(a, 1.0f / len) : XrVector3f{0.0f, 0.0f, -1.0f};
+}
+XrVector3f Rotate(XrQuaternionf q, XrVector3f v) {
+  const XrVector3f u{q.x, q.y, q.z};
+  const XrVector3f t = Scale(Cross(u, v), 2.0f);
+  return Add(Add(v, Scale(t, q.w)), Cross(u, t));
+}
+// The rotation whose columns are the given orthonormal axes.
+XrQuaternionf FromAxes(XrVector3f x, XrVector3f y, XrVector3f z) {
+  XrQuaternionf q{};
+  const float trace = x.x + y.y + z.z;
+  if (trace > 0.0f) {
+    const float k = 0.5f / std::sqrt(trace + 1.0f);
+    q = {(y.z - z.y) * k, (z.x - x.z) * k, (x.y - y.x) * k, 0.25f / k};
+  } else if (x.x > y.y && x.x > z.z) {
+    const float k = 2.0f * std::sqrt(1.0f + x.x - y.y - z.z);
+    q = {0.25f * k, (y.x + x.y) / k, (z.x + x.z) / k, (y.z - z.y) / k};
+  } else if (y.y > z.z) {
+    const float k = 2.0f * std::sqrt(1.0f + y.y - x.x - z.z);
+    q = {(y.x + x.y) / k, 0.25f * k, (z.y + y.z) / k, (z.x - x.z) / k};
+  } else {
+    const float k = 2.0f * std::sqrt(1.0f + z.z - x.x - y.y);
+    q = {(z.x + x.z) / k, (z.y + y.z) / k, 0.25f * k, (x.y - y.x) / k};
+  }
+  return q;
+}
+
+// The laser: where it points, what it is over, and what the trigger does.
+//
+// Hover moves the same focus the stick moves, so the highlight, the A button
+// and the trigger all agree on which control is meant. The timeline is the
+// one region that is not a button: pulling the trigger on it starts a drag
+// that previews while held and seeks on release, as on the panel.
+template <typename Activate>
+void UpdatePointer(Session& s, JNIEnv* env, const Activate& activateFocus) {
+  s.triggerHeldOnFocus = false;
+  if (s.aimSpaces[0] == XR_NULL_HANDLE && s.aimSpaces[1] == XR_NULL_HANDLE) return;
+
+  // Triggers first: the hand that pulls one takes the laser.
+  bool triggerPressed = false;
+  bool triggerReleased = false;
+  bool triggerHeld = false;
+  for (int hand = 0; hand < 2; ++hand) {
+    XrActionStateGetInfo getInfo{XR_TYPE_ACTION_STATE_GET_INFO};
+    getInfo.action = s.triggerAction;
+    getInfo.subactionPath = s.handPaths[hand];
+    XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+    if (XR_FAILED(xrGetActionStateBoolean(s.session, &getInfo, &state)) || state.isActive != XR_TRUE) continue;
+    const bool down = state.currentState == XR_TRUE;
+    const bool changed = state.changedSinceLastSync == XR_TRUE;
+    if (down && changed) {
+      s.activeHand = hand;
+      triggerPressed = true;
+    }
+    if (hand == s.activeHand) {
+      triggerHeld = down;
+      if (!down && changed) triggerReleased = true;
+    }
+  }
+
+  // Where the active hand points, in the space the bar lives in.
+  s.pointerTracked = false;
+  s.pointerOnOsd = false;
+  const XrSpace aim = s.aimSpaces[s.activeHand];
+  if (aim != XR_NULL_HANDLE && s.lastDisplayTime != 0) {
+    XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+    const XrSpaceLocationFlags needed = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    if (XR_SUCCEEDED(xrLocateSpace(aim, s.space, s.lastDisplayTime, &location)) &&
+        (location.locationFlags & needed) == needed) {
+      s.pointerTracked = true;
+      s.pointerOrigin = location.pose.position;
+      // OpenXR aim poses point down their -Z axis.
+      s.pointerDirection = Normalize(Rotate(location.pose.orientation, {0.0f, 0.0f, -1.0f}));
+    }
+  }
+
+  // The bar is a quad facing +Z, so the hit is one plane intersection.
+  float px = -1.0f;
+  float py = -1.0f;
+  const bool barUp = s.osdVisible.load() && s.osdSwapchain != XR_NULL_HANDLE && s.osdWidth > 0.0f;
+  s.pointerLength = kBeamFreeLengthMeters;
+  if (s.pointerTracked && barUp && std::fabs(s.pointerDirection.z) > 1e-4f) {
+    const float t = (s.osdCentre.z - s.pointerOrigin.z) / s.pointerDirection.z;
+    if (t > 0.0f) {
+      const XrVector3f hit = Add(s.pointerOrigin, Scale(s.pointerDirection, t));
+      const float u = (hit.x - s.osdCentre.x) / s.osdWidth + 0.5f;
+      const float v = 0.5f - (hit.y - s.osdCentre.y) / s.osdHeight;
+      px = u * static_cast<float>(kOsdPixelWidth);
+      py = v * static_cast<float>(kOsdPixelHeight);
+      if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+        s.pointerOnOsd = true;
+        s.pointerLength = t;
+      }
+    }
+  }
+
+  // What is under it.
+  int region = -1;
+  float timelineLeft = 0.0f;
+  float timelineRight = 0.0f;
+  {
+    std::lock_guard<std::mutex> lock(s.hitMutex);
+    for (const HitRegion& r : s.hitRegions) {
+      if (r.id == kRegionTimeline) {
+        timelineLeft = r.left;
+        timelineRight = r.right;
+      }
+      if (s.pointerOnOsd && px >= r.left && px <= r.right && py >= r.top && py <= r.bottom) region = r.id;
+    }
+  }
+  const auto timelineFraction = [&]() {
+    if (timelineRight <= timelineLeft) return 0.0f;
+    return std::clamp((px - timelineLeft) / (timelineRight - timelineLeft), 0.0f, 1.0f);
+  };
+
+  // A drag keeps going wherever the laser wanders, as a mouse drag does, and
+  // only the release decides.
+  if (s.dragging) {
+    if (px >= 0.0f || s.pointerOnOsd) {
+      s.lastScrub = static_cast<int>(timelineFraction() * kInputFractionScale + 0.5f);
+    }
+    // The preview redraws the bar on this thread, so it is rationed: every
+    // frame would stall the frame loop. The release below always uses the
+    // latest position, so nothing is lost.
+    const auto now = std::chrono::steady_clock::now();
+    if (s.lastScrub != s.lastScrubSent && now - s.lastScrubTime >= std::chrono::milliseconds(40)) {
+      s.lastScrubSent = s.lastScrub;
+      s.lastScrubTime = now;
+      DispatchInput(env, kInputScrubBase + s.lastScrub);
+    }
+    if (triggerReleased || !triggerHeld) {
+      s.dragging = false;
+      if (s.lastScrub >= 0) DispatchInput(env, kInputSeekToBase + s.lastScrub);
+      s.lastScrub = -1;
+      s.lastScrubSent = -1;
+    }
+    s.hoverRegion = kRegionTimeline;
+    return;
+  }
+
+  if (region != s.hoverRegion) {
+    s.hoverRegion = region;
+    if (region >= 0 && region < kButtonCount && region != s.uiFocus.load()) {
+      s.uiFocus.store(region);
+      DispatchInput(env, kInputFocusBase + region);
+    }
+  }
+
+  // Resting on the bar is using it: it must not vanish under the cursor.
+  const auto now = std::chrono::steady_clock::now();
+  if (s.pointerOnOsd && now - s.lastKeepAlive > std::chrono::milliseconds(1500)) {
+    s.lastKeepAlive = now;
+    DispatchInput(env, kInputKeepAlive);
+  }
+
+  if (triggerPressed) {
+    if (!barUp) {
+      // Any button brings the bar back; the first pull only shows it.
+      DispatchInput(env, kInputShowBar);
+    } else if (region == kRegionTimeline) {
+      s.dragging = true;
+      s.lastScrub = static_cast<int>(timelineFraction() * kInputFractionScale + 0.5f);
+      s.lastScrubSent = s.lastScrub;
+      s.lastScrubTime = std::chrono::steady_clock::now();
+      DispatchInput(env, kInputScrubBase + s.lastScrub);
+    } else if (region >= 0 && region < kButtonCount) {
+      activateFocus(region);
+    }
+  }
+  // Holding the trigger on a seek control repeats, as holding A does.
+  s.triggerHeldOnFocus = triggerHeld && region >= 0 && region == s.uiFocus.load();
+}
+
 // Reads the controllers once per frame and reports button edges.
 //
 // Only while focused: an unfocused session still syncs, but the runtime is
@@ -927,8 +1300,10 @@ void PollInput(Session& s, JNIEnv* env) {
     return state.isActive == XR_TRUE && state.currentState == XR_TRUE && state.changedSinceLastSync == XR_TRUE;
   };
 
-  if (pressed(s.playPauseAction)) {
-    const int focus = s.uiFocus.load();
+  // Pressing a control, by A on the focused one or by the trigger on the one
+  // under the laser. One path, so the two can never disagree about what a
+  // control does.
+  const auto activateFocus = [&](int focus) {
     if (focus == kButtonPlayPause) {
       DispatchInput(env, kInputPlayPause);
     } else if (focus == kButtonSeekBack) {
@@ -969,8 +1344,11 @@ void PollInput(Session& s, JNIEnv* env) {
     } else {
       DispatchInput(env, kInputPlayPause);
     }
-  }
+  };
+  if (pressed(s.playPauseAction)) activateFocus(s.uiFocus.load());
   if (pressed(s.exitAction)) DispatchInput(env, kInputExit);
+
+  UpdatePointer(s, env, activateFocus);
 
   // Holding the button down on a seek control keeps seeking, slowly at first
   // and then faster. A film is hours long and a step is seconds, so crossing
@@ -978,7 +1356,7 @@ void PollInput(Session& s, JNIEnv* env) {
   // little and a long one travels.
   {
     const XrActionStateBoolean activate = readBoolean(s.playPauseAction);
-    const bool held = activate.isActive == XR_TRUE && activate.currentState == XR_TRUE;
+    const bool held = (activate.isActive == XR_TRUE && activate.currentState == XR_TRUE) || s.triggerHeldOnFocus;
     const int focus = s.uiFocus.load();
     const bool onSeek = focus == kButtonSeekBack || focus == kButtonSeekForward;
     const auto now = std::chrono::steady_clock::now();
@@ -1009,7 +1387,7 @@ void PollInput(Session& s, JNIEnv* env) {
   // side's business entirely and should not wait on a round trip.
   if (pressed(s.recenterAction)) s.recenterRequested.store(true);
   if (pressed(s.stereoAction)) {
-    const int next = (s.stereoMode.load() + 1) % 3;
+    const int next = (s.stereoMode.load() + 1) % kStereoLayoutCount;
     s.stereoMode.store(next);
     LOGI("stereo mode -> %d", next);
     DispatchInput(env, kInputStereoModeBase + next);
@@ -1050,6 +1428,7 @@ void SubmitFrame(Session& s) {
   XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
   XrFrameState frameState{XR_TYPE_FRAME_STATE};
   if (XR_FAILED(xrWaitFrame(s.session, &waitInfo, &frameState))) return;
+  s.lastDisplayTime = frameState.predictedDisplayTime;
 
   XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
   if (XR_FAILED(xrBeginFrame(s.session, &beginInfo))) return;
@@ -1090,7 +1469,8 @@ void SubmitFrame(Session& s) {
   // meant for it: same geometry, same swapchain, different source rectangle.
   // This needs no extension -- eyeVisibility is core OpenXR -- and no second
   // decode, which is what makes 3D nearly free here.
-  const StereoMode stereo = static_cast<StereoMode>(s.stereoMode.load());
+  const int stereoLayout = s.stereoMode.load();
+  const StereoMode stereo = StereoOf(stereoLayout);
 
   // The part of the swapchain that holds picture. All of it for the
   // mediacodec vo; for a GL vo, the rectangle mpv fitted the film into, so
@@ -1134,6 +1514,7 @@ void SubmitFrame(Session& s) {
     case StereoMode::Mono:
       break;
   }
+  if (EyesSwapped(stereoLayout)) std::swap(leftRect, rightRect);
 
   XrCompositionLayerCylinderKHR cylinder{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
   cylinder.next = g_debug.sharpen ? static_cast<const void*>(&layerSettings) : static_cast<const void*>(&imageLayout);
@@ -1187,6 +1568,44 @@ void SubmitFrame(Session& s) {
   const float osdBase = g_debug.osdDistance > 0.0f ? g_debug.osdDistance : kOsdDistanceMeters;
   osd.pose.position = {0.0f, kOsdHeightOffsetMeters * screenScale, -osdBase * screenScale};
   osd.size = {kOsdWidthMeters * screenScale, kOsdWidthMeters * screenScale * kOsdPixelHeight / kOsdPixelWidth};
+  s.osdCentre = osd.pose.position;
+  s.osdWidth = osd.size.width;
+  s.osdHeight = osd.size.height;
+
+  // The laser, from the controller to the bar, turned about its own length
+  // to face the viewer as squarely as a line can. A quad has no thickness,
+  // so this is what keeps it from vanishing edge-on.
+  XrCompositionLayerQuad beam{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  beam.next = &osdLayout;
+  beam.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+                    XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+  beam.space = s.space;
+  beam.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+  beam.subImage.swapchain = s.beamSwapchain;
+  beam.subImage.imageRect = {{0, 0}, {kBeamPixelWidth, kBeamPixelHeight}};
+  beam.pose.orientation.w = 1.0f;
+  XrCompositionLayerQuad cursor = beam;
+  cursor.subImage.swapchain = s.cursorSwapchain;
+  cursor.subImage.imageRect = {{0, 0}, {kCursorPixelSize, kCursorPixelSize}};
+  if (s.pointerTracked) {
+    const XrVector3f d = s.pointerDirection;
+    const float length = s.pointerLength;
+    const XrVector3f centre = Add(s.pointerOrigin, Scale(d, length * 0.5f));
+    // The viewer sits at this space's origin: recentring puts it there.
+    const XrVector3f toEye = Scale(centre, -1.0f);
+    XrVector3f z = Sub(toEye, Scale(d, Dot(toEye, d)));
+    if (Dot(z, z) < 1e-8f) z = {0.0f, 0.0f, 1.0f};
+    z = Normalize(z);
+    const XrVector3f x = Normalize(Cross(d, z));
+    z = Cross(x, d);
+    beam.pose.orientation = FromAxes(x, d, z);
+    beam.pose.position = centre;
+    beam.size = {kBeamWidthMeters * screenScale, length};
+    // Just proud of the bar, so it is never buried in it.
+    cursor.pose.position = Add(s.pointerOrigin, Scale(d, length));
+    cursor.pose.position.z += 0.004f;
+    cursor.size = {kCursorSizeMeters * screenScale, kCursorSizeMeters * screenScale};
+  }
 
 
   // The right eye's half, when there is one. A copy of the left layer with the
@@ -1228,6 +1647,9 @@ void SubmitFrame(Session& s) {
   // whole surface, sometimes in the bars below a wide film.
   subtitles.centralAngle = frameAngle;
   subtitles.aspectRatio = kScreenAspectRatio;
+  // Radius scales distance and height together, so the angles -- what the
+  // eye reads as size and position -- are unchanged.
+  if (stereo != StereoMode::Mono) subtitles.radius = cylinder.radius * kStereoSubtitleDepthFactor;
   subtitles.next = &subtitleBlend;
   subtitles.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
   subtitles.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -1270,7 +1692,7 @@ void SubmitFrame(Session& s) {
   const bool showPassthrough = background == Background::Passthrough && s.passthroughLayer != XR_NULL_HANDLE;
   const bool showStarfield = background == Background::Space && s.starfieldSwapchain != XR_NULL_HANDLE;
 
-  const XrCompositionLayerBaseHeader* layers[6];
+  const XrCompositionLayerBaseHeader* layers[8];
   uint32_t layerCount = 0;
   if (showPassthrough) layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&passthroughLayer);
   if (showStarfield) layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&starfield);
@@ -1278,6 +1700,12 @@ void SubmitFrame(Session& s) {
   if (isStereo) layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&cylinderRight);
   if (showSubtitles) layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&subtitles);
   if (showOsd) layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&osd);
+  // Only while the bar is up: during the film the laser is noise.
+  const bool showBeam = showOsd && s.pointerTracked && s.beamSwapchain != XR_NULL_HANDLE;
+  if (showBeam) layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&beam);
+  if (showBeam && s.pointerOnOsd && s.cursorSwapchain != XR_NULL_HANDLE) {
+    layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&cursor);
+  }
 
   XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
   endInfo.displayTime = frameState.predictedDisplayTime;
@@ -1373,6 +1801,19 @@ void RunSession(Session& s) {
   s.subtitleSwapchain = XR_NULL_HANDLE;
   if (s.starfieldSwapchain != XR_NULL_HANDLE) xrDestroySwapchain(s.starfieldSwapchain);
   s.starfieldSwapchain = XR_NULL_HANDLE;
+  if (s.beamSwapchain != XR_NULL_HANDLE) xrDestroySwapchain(s.beamSwapchain);
+  if (s.cursorSwapchain != XR_NULL_HANDLE) xrDestroySwapchain(s.cursorSwapchain);
+  s.beamSwapchain = XR_NULL_HANDLE;
+  s.cursorSwapchain = XR_NULL_HANDLE;
+  for (XrSpace& aim : s.aimSpaces) {
+    if (aim != XR_NULL_HANDLE) xrDestroySpace(aim);
+    aim = XR_NULL_HANDLE;
+  }
+  s.pointerTracked = false;
+  s.pointerOnOsd = false;
+  s.dragging = false;
+  s.hoverRegion = -1;
+  s.lastDisplayTime = 0;
   if (s.actionSet != XR_NULL_HANDLE) xrDestroyActionSet(s.actionSet);
   if (s.osdSwapchain != XR_NULL_HANDLE) xrDestroySwapchain(s.osdSwapchain);
   if (s.swapchain != XR_NULL_HANDLE) xrDestroySwapchain(s.swapchain);
@@ -1474,6 +1915,29 @@ Java_com_edde746_plezy_xr_ImmersiveSession_nativeSetContentFps(JNIEnv*, jclass, 
   // Applied on the session thread: the refresh request belongs with the frame
   // loop, and this may arrive before the session exists at all.
   g_session.refreshRatePending.store(true);
+}
+
+// Where the bar's controls are, as [id, left, top, right, bottom] quintets in
+// OSD pixels. Sent by Kotlin every time it draws the bar.
+extern "C" JNIEXPORT void JNICALL
+Java_com_edde746_plezy_xr_ImmersiveSession_nativeSetOsdHitRegions(JNIEnv* env, jclass, jfloatArray regions) {
+  if (regions == nullptr) return;
+  const jsize count = env->GetArrayLength(regions);
+  std::vector<float> values(static_cast<size_t>(count));
+  env->GetFloatArrayRegion(regions, 0, count, values.data());
+  std::vector<HitRegion> parsed;
+  for (jsize i = 0; i + 4 < count; i += 5) {
+    parsed.push_back({static_cast<int>(values[i]), values[i + 1], values[i + 2], values[i + 3], values[i + 4]});
+  }
+  std::lock_guard<std::mutex> lock(g_session.hitMutex);
+  g_session.hitRegions = std::move(parsed);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_edde746_plezy_xr_ImmersiveSession_nativeSetStereoMode(JNIEnv*, jclass, jint mode) {
+  const int layout = mode >= 0 && mode < kStereoLayoutCount ? mode : 0;
+  g_session.stereoMode.store(layout);
+  LOGI("stereo mode set to %d", layout);
 }
 
 extern "C" JNIEXPORT void JNICALL

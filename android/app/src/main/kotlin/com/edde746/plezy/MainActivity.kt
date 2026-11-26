@@ -945,6 +945,11 @@ class MainActivity : FlutterActivity() {
             ImmersiveSession.setContentFps((call.argument<Number>("fps") ?: 0).toDouble())
             result.success(null)
           }
+          "setStereoHint" -> {
+            val key = call.argument<String>("key")
+            if (key != null) ImmersiveSession.setStereoHint(this, key, call.argument<Number>("layout")?.toInt() ?: 0)
+            result.success(null)
+          }
           else -> result.notImplemented()
         }
       }

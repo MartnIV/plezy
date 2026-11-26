@@ -48,6 +48,14 @@ object ImmersiveSession {
   @JvmStatic
   external fun nativeSetContentFps(fps: Float)
 
+  /** Where the bar's controls are, for the laser. See ImmersiveOsd.hitRegions. */
+  @JvmStatic
+  external fun nativeSetOsdHitRegions(regions: FloatArray)
+
+  /** 0 2D, 1 SBS, 2 TB, 3 SBS with the eyes swapped, 4 TB swapped. Mirrors StereoLayout in the session. */
+  @JvmStatic
+  external fun nativeSetStereoMode(mode: Int)
+
   /** The film's display aspect, and whether the renderer letterboxed it into the swapchain. */
   @JvmStatic
   external fun nativeSetContentShape(aspect: Float, letterboxed: Boolean)
@@ -69,6 +77,44 @@ object ImmersiveSession {
   fun setContentFps(fps: Double) {
     if (!loaded || fps <= 0.0) return
     nativeSetContentFps(fps.toFloat())
+  }
+
+  // The 3D layout for the film that is loaded, and the key it is remembered
+  // under. Held here rather than only in the session because the hint usually
+  // arrives while the film is still on the panel, before the library is even
+  // loaded.
+  private const val STEREO_PREFS = "immersive_stereo_layout"
+  private const val STEREO_LAYOUTS = 5
+
+  @Volatile
+  private var stereoKey: String? = null
+
+  @Volatile
+  private var stereoMode = 0
+
+  /**
+   * Sets the 3D layout for a newly loaded film: the one the viewer chose for it
+   * last time if there is one, otherwise what its name declares.
+   *
+   * A remembered choice beats the name on purpose. The name is a guess that is
+   * right nearly always; when it is wrong the viewer fixes it once, with the
+   * grip, and should never have to fix it again -- swapped eyes above all,
+   * which no name says.
+   */
+  fun setStereoHint(context: android.content.Context, key: String, detected: Int) {
+    val remembered = context.getSharedPreferences(STEREO_PREFS, android.content.Context.MODE_PRIVATE).getInt(key, -1)
+    val mode = if (remembered in 0 until STEREO_LAYOUTS) remembered else detected.coerceIn(0, 2)
+    Log.i(TAG, "3D layout for $key: $mode (${if (remembered >= 0) "remembered" else "from the name"})")
+    stereoKey = key
+    stereoMode = mode
+    if (loaded) nativeSetStereoMode(mode)
+  }
+
+  private fun rememberStereoMode(mode: Int) {
+    stereoMode = mode
+    val key = stereoKey ?: return
+    appContext?.getSharedPreferences(STEREO_PREFS, android.content.Context.MODE_PRIVATE)
+      ?.edit()?.putInt(key, mode)?.apply()
   }
 
   /**
@@ -132,6 +178,7 @@ object ImmersiveSession {
     }
     ImmersiveOsd.draw(surface, withPreview(status), buttons = barIcons, focusedButton = focusedButton,
       seeking = previewPositionMs != null)
+    nativeSetOsdHitRegions(ImmersiveOsd.hitRegions)
     nativeSetOsdVisible(true)
     Log.i(TAG, "osd shown: ${status.positionMs}/${status.durationMs} playing=${status.isPlaying} focus=$focusedButton")
     osdHideRunnable?.let(osdHandler::removeCallbacks)
@@ -153,6 +200,7 @@ object ImmersiveSession {
     val surface = nativeOsdSurface() ?: return
     ImmersiveOsd.draw(surface, withPreview(status), notice = text.ifEmpty { null }, buttons = barIcons,
       focusedButton = focusedButton, seeking = previewPositionMs != null)
+    nativeSetOsdHitRegions(ImmersiveOsd.hitRegions)
     nativeSetOsdVisible(true)
     osdHideRunnable?.let(osdHandler::removeCallbacks)
     val hide = Runnable { nativeSetOsdVisible(false) }
@@ -191,6 +239,7 @@ object ImmersiveSession {
     val surface = nativeOsdSurface() ?: return
     ImmersiveOsd.draw(surface, withPreview(status), buttons = barIcons, focusedButton = focusedButton,
       seeking = previewPositionMs != null)
+    nativeSetOsdHitRegions(ImmersiveOsd.hitRegions)
   }
 
   @Synchronized
@@ -243,6 +292,12 @@ object ImmersiveSession {
   private const val INPUT_BACKGROUND_BASE = 30
   private const val INPUT_SCREEN_BASE = 40
   private const val INPUT_TILT_BASE = 50
+  // Mirrors the pointer codes in immersive_session.cpp.
+  private const val INPUT_KEEP_ALIVE = 5
+  private const val INPUT_SHOW_BAR = 6
+  private const val INPUT_SCRUB_BASE = 100_000
+  private const val INPUT_SEEK_TO_BASE = 200_000
+  private const val INPUT_FRACTION_SCALE = 10_000
 
   @Volatile
   private var tiltFree = false
@@ -286,10 +341,42 @@ object ImmersiveSession {
    */
   private val barIcons = listOf(BarIcon.SCREEN, BarIcon.TILT, BarIcon.BACKGROUND, BarIcon.EXIT)
 
-  private val stereoLabels = arrayOf("2D", "3D side-by-side", "3D top/bottom")
+  private val stereoLabels =
+    arrayOf("2D", "3D side-by-side", "3D top/bottom", "3D side-by-side, eyes swapped", "3D top/bottom, eyes swapped")
 
   @JvmStatic
   fun onInputFromNative(action: Int) {
+    if (action >= INPUT_SEEK_TO_BASE) {
+      // Releasing a timeline drag: go where it was let go. The preview stays
+      // until the player catches up, so the knob does not snap back first.
+      val status = lastStatus ?: return
+      val target = status.durationMs * (action - INPUT_SEEK_TO_BASE) / INPUT_FRACTION_SCALE
+      previewPositionMs = target
+      armPreviewExpiry()
+      showOsd(status)
+      val channel = MainActivity.immersiveInputChannel ?: return
+      Handler(Looper.getMainLooper()).post {
+        try {
+          channel.invokeMethod("seekTo", mapOf("positionMs" to target))
+        } catch (error: Throwable) {
+          Log.w(TAG, "could not deliver immersive seek", error)
+        }
+      }
+      return
+    }
+    if (action >= INPUT_SCRUB_BASE) {
+      // Dragging the timeline: the bar follows the laser, nothing seeks yet.
+      val status = lastStatus ?: return
+      previewClear?.let(osdHandler::removeCallbacks)
+      previewPositionMs = status.durationMs * (action - INPUT_SCRUB_BASE) / INPUT_FRACTION_SCALE
+      showOsd(status)
+      return
+    }
+    if (action == INPUT_KEEP_ALIVE || action == INPUT_SHOW_BAR) {
+      val status = lastStatus
+      if (status != null) showOsd(status) else showNotice("")
+      return
+    }
     if (action == INPUT_EXIT) {
       onSessionEnded?.invoke()
       return
@@ -330,6 +417,7 @@ object ImmersiveSession {
     }
     if (action >= INPUT_STEREO_MODE_BASE) {
       val mode = action - INPUT_STEREO_MODE_BASE
+      rememberStereoMode(mode)
       stereoLabels.getOrNull(mode)?.let { showNotice(it) }
       return
     }
@@ -376,7 +464,9 @@ object ImmersiveSession {
     starfieldDrawn = false
     focusedButton = 1
     appContext = activity.applicationContext
-    return nativeStart(activity, width, height)
+    val surface = nativeStart(activity, width, height)
+    if (surface != null) nativeSetStereoMode(stereoMode)
+    return surface
   }
 
   @Synchronized
